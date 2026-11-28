@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter_svg/flutter_svg.dart';
 
 void main() {
   runApp(const ToguNavigatorApp());
@@ -15,6 +16,10 @@ const Color kBurgundy = Color(0xFF8B1E3F);
 const Color kBackground = Color(0xFFF7F7F9);
 const Color kIconBg = Color(0xFFF5E2E7);
 const Color kImageBg = Color(0xFFF1E7EA);
+
+/// Цвета подсветки помещений на схеме этажа (в формате SVG).
+const String kHighlightTarget = '#8B1E3F'; // куда идти
+const String kHighlightStart = '#2E7D32'; // где вы сейчас
 
 // ============================================================
 // МОДЕЛИ ДАННЫХ
@@ -96,6 +101,13 @@ class Room {
 // ЗАГРУЗКА ДАННЫХ
 // ============================================================
 
+/// Файлы с помещениями: можно вести по одному на этаж или корпус.
+/// Новый файл положите в assets/data и добавьте его сюда.
+const List<String> kRoomFiles = [
+  'assets/data/rooms.json',
+  'assets/data/rooms_k1_floor5.json',
+];
+
 class DataRepository {
   final List<Building> buildings;
   final List<Room> rooms;
@@ -105,11 +117,16 @@ class DataRepository {
   static Future<DataRepository> load() async {
     final b = jsonDecode(await rootBundle.loadString('assets/data/buildings.json'))
         as List<dynamic>;
-    final r = jsonDecode(await rootBundle.loadString('assets/data/rooms.json'))
-        as List<dynamic>;
+    final rooms = <Room>[];
+    for (final path in kRoomFiles) {
+      final list = jsonDecode(await rootBundle.loadString(path)) as List<dynamic>;
+      rooms.addAll(
+        list.map((e) => Room.fromJson(e as Map<String, dynamic>)),
+      );
+    }
     return DataRepository(
       b.map((e) => Building.fromJson(e as Map<String, dynamic>)).toList(),
-      r.map((e) => Room.fromJson(e as Map<String, dynamic>)).toList(),
+      rooms,
     );
   }
 
@@ -118,6 +135,29 @@ class DataRepository {
       if (b.id == id) return b;
     }
     return null;
+  }
+
+  /// Файл схемы для этажа корпуса (берётся у любого помещения этого этажа).
+  String? planFor(String buildingId, int floor) {
+    for (final r in rooms) {
+      if (r.buildingId == buildingId && r.floor == floor && r.plan.isNotEmpty) {
+        return r.plan;
+      }
+    }
+    return null;
+  }
+
+  /// Схема для конкретного помещения: своя или общая для его этажа.
+  String planForRoom(Room r) =>
+      r.plan.isNotEmpty ? r.plan : (planFor(r.buildingId, r.floor) ?? '');
+
+  /// Этажи корпуса, для которых есть схема (по убыванию).
+  List<int> floorsWithPlan(String buildingId) {
+    final floors = <int>{};
+    for (final r in rooms) {
+      if (r.buildingId == buildingId && r.plan.isNotEmpty) floors.add(r.floor);
+    }
+    return floors.toList()..sort((a, b) => b.compareTo(a));
   }
 
   List<Room> roomsOfBuilding(String buildingId) {
@@ -210,8 +250,11 @@ class _HomeScreenState extends State<HomeScreen> {
   void _openRoom(DataRepository repo, Room r) {
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) =>
-            RoomScreen(room: r, building: repo.buildingById(r.buildingId)),
+        builder: (_) => RoomScreen(
+          repo: repo,
+          room: r,
+          building: repo.buildingById(r.buildingId),
+        ),
       ),
     );
   }
@@ -1126,7 +1169,8 @@ class BuildingScreen extends StatelessWidget {
                 buildingName: building.name,
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(
-                    builder: (_) => RoomScreen(room: r, building: building),
+                    builder: (_) =>
+                        RoomScreen(repo: repo, room: r, building: building),
                   ),
                 ),
               ),
@@ -1142,10 +1186,16 @@ class BuildingScreen extends StatelessWidget {
 // ============================================================
 
 class RoomScreen extends StatelessWidget {
+  final DataRepository repo;
   final Room room;
   final Building? building;
 
-  const RoomScreen({super.key, required this.room, required this.building});
+  const RoomScreen({
+    super.key,
+    required this.repo,
+    required this.room,
+    required this.building,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -1181,7 +1231,20 @@ class RoomScreen extends StatelessWidget {
           const SizedBox(height: 20),
           const _SectionTitle('Схема этажа'),
           const SizedBox(height: 8),
-          PlanView(plan: room.plan),
+          PlanView(
+            plan: repo.planForRoom(room),
+            highlights: {room.id: kHighlightTarget},
+            onOpen: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => FloorPlanScreen(
+                  repo: repo,
+                  buildingId: room.buildingId,
+                  initialFloor: room.floor,
+                  highlights: {room.id: kHighlightTarget},
+                ),
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -1192,10 +1255,63 @@ class RoomScreen extends StatelessWidget {
 // СХЕМА ЭТАЖА (пока картинка или заглушка)
 // ============================================================
 
-class PlanView extends StatelessWidget {
+/// Содержимое схемы: картинка (png/jpg) или векторная схема (svg).
+/// Для svg можно подсветить помещения: highlights = {id помещения: '#цвет'}.
+/// Подсвечивается элемент схемы, у которого id совпадает с id помещения.
+class PlanContent extends StatefulWidget {
   final String plan;
+  final Map<String, String> highlights;
 
-  const PlanView({super.key, required this.plan});
+  const PlanContent({
+    super.key,
+    required this.plan,
+    this.highlights = const {},
+  });
+
+  @override
+  State<PlanContent> createState() => _PlanContentState();
+}
+
+class _PlanContentState extends State<PlanContent> {
+  Future<String>? _svg;
+
+  bool get _isSvg => widget.plan.toLowerCase().endsWith('.svg');
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(PlanContent oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.plan != widget.plan) _load();
+  }
+
+  void _load() {
+    _svg = _isSvg ? rootBundle.loadString('assets/plans/${widget.plan}') : null;
+  }
+
+  String _applyHighlights(String svg) {
+    var out = svg;
+    widget.highlights.forEach((id, color) {
+      out = out.replaceFirst(
+        'id="$id"',
+        'id="$id" fill="$color" fill-opacity="0.35"',
+      );
+    });
+    return out;
+  }
+
+  double _aspectRatio(String svg) {
+    final m = RegExp(r'viewBox="[\d.\-]+[ ,]+[\d.\-]+[ ,]+([\d.]+)[ ,]+([\d.]+)"')
+        .firstMatch(svg);
+    if (m == null) return 3.0;
+    final w = double.tryParse(m.group(1)!) ?? 3.0;
+    final h = double.tryParse(m.group(2)!) ?? 1.0;
+    return h == 0 ? 3.0 : w / h;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1209,15 +1325,246 @@ class PlanView extends StatelessWidget {
       child: const Text('Схема появится позже'),
     );
 
-    if (plan.isEmpty) return placeholder;
+    if (widget.plan.isEmpty) return placeholder;
 
-    return ClipRRect(
+    if (_isSvg) {
+      return FutureBuilder<String>(
+        future: _svg,
+        builder: (context, snap) {
+          if (snap.hasError) return placeholder;
+          if (!snap.hasData) {
+            return const SizedBox(
+              height: 180,
+              child: Center(child: CircularProgressIndicator()),
+            );
+          }
+          final svg = _applyHighlights(snap.data!);
+          return AspectRatio(
+            aspectRatio: _aspectRatio(svg),
+            child: SvgPicture.string(svg, fit: BoxFit.contain),
+          );
+        },
+      );
+    }
+
+    return Image.asset(
+      'assets/plans/${widget.plan}',
+      errorBuilder: (context, error, stackTrace) => placeholder,
+    );
+  }
+}
+
+/// Схема в карточке: нажатие открывает её на весь экран (там есть масштаб и этажи).
+class PlanView extends StatelessWidget {
+  final String plan;
+  final Map<String, String> highlights;
+  final VoidCallback? onOpen;
+
+  const PlanView({
+    super.key,
+    required this.plan,
+    this.highlights = const {},
+    this.onOpen,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final content = ClipRRect(
       borderRadius: BorderRadius.circular(16),
-      child: InteractiveViewer(
-        child: Image.asset(
-          'assets/plans/$plan',
-          errorBuilder: (context, error, stackTrace) => placeholder,
-        ),
+      child: Container(
+        color: Colors.white,
+        child: PlanContent(plan: plan, highlights: highlights),
+      ),
+    );
+
+    if (onOpen == null || plan.isEmpty) return content;
+
+    return GestureDetector(
+      onTap: onOpen,
+      child: Stack(
+        children: [
+          content,
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: Container(
+              padding: const EdgeInsets.all(6),
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                shape: BoxShape.circle,
+                boxShadow: [BoxShadow(color: Colors.black26, blurRadius: 4)],
+              ),
+              child: const Icon(Icons.open_in_full, size: 18, color: kBurgundy),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Схема на весь экран: масштаб (щипок, двойное касание, кнопки) и переключение этажей.
+class FloorPlanScreen extends StatefulWidget {
+  final DataRepository repo;
+  final String buildingId;
+  final int initialFloor;
+  final Map<String, String> highlights;
+  final List<int> extraFloors;
+
+  const FloorPlanScreen({
+    super.key,
+    required this.repo,
+    required this.buildingId,
+    required this.initialFloor,
+    this.highlights = const {},
+    this.extraFloors = const [],
+  });
+
+  @override
+  State<FloorPlanScreen> createState() => _FloorPlanScreenState();
+}
+
+class _FloorPlanScreenState extends State<FloorPlanScreen> {
+  final TransformationController _controller = TransformationController();
+  late int _floor = widget.initialFloor;
+  Size _viewport = Size.zero;
+
+  late final List<int> _floors = (<int>{
+    ...widget.repo.floorsWithPlan(widget.buildingId),
+    ...widget.extraFloors,
+    widget.initialFloor,
+  }.toList()
+    ..sort((a, b) => b.compareTo(a)));
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _reset() => _controller.value = Matrix4.identity();
+
+  void _zoom(double factor) {
+    final current = _controller.value.getMaxScaleOnAxis();
+    final target = (current * factor).clamp(1.0, 8.0).toDouble();
+    if (target <= 1.0001) {
+      _reset();
+      return;
+    }
+    final f = target / current;
+    final c = Offset(_viewport.width / 2, _viewport.height / 2);
+    _controller.value = Matrix4.translationValues(c.dx, c.dy, 0) *
+        Matrix4.diagonal3Values(f, f, 1) *
+        Matrix4.translationValues(-c.dx, -c.dy, 0) *
+        _controller.value;
+  }
+
+  void _onDoubleTap() {
+    if (_controller.value.getMaxScaleOnAxis() > 1.1) {
+      _reset();
+    } else {
+      _zoom(2.5);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final building = widget.repo.buildingById(widget.buildingId);
+    final plan = widget.repo.planFor(widget.buildingId, _floor) ?? '';
+
+    return Scaffold(
+      appBar: AppBar(title: Text(building?.name ?? 'Схема этажа')),
+      body: Column(
+        children: [
+          if (_floors.length > 1)
+            SizedBox(
+              height: 56,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                children: [
+                  for (final f in _floors)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text('$f этаж'),
+                        selected: f == _floor,
+                        selectedColor: kIconBg,
+                        onSelected: (_) {
+                          setState(() => _floor = f);
+                          _reset();
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                _viewport = constraints.biggest;
+                return Stack(
+                  children: [
+                    const Positioned.fill(
+                      child: ColoredBox(color: Colors.white),
+                    ),
+                    GestureDetector(
+                      onDoubleTap: _onDoubleTap,
+                      child: InteractiveViewer(
+                        transformationController: _controller,
+                        minScale: 1,
+                        maxScale: 8,
+                        boundaryMargin: const EdgeInsets.all(24),
+                        child: Center(
+                          child: PlanContent(
+                            key: ValueKey(plan),
+                            plan: plan,
+                            highlights: widget.highlights,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      right: 12,
+                      bottom: 12,
+                      child: Column(
+                        children: [
+                          _MapButton(icon: Icons.add, onTap: () => _zoom(1.6)),
+                          const SizedBox(height: 8),
+                          _MapButton(
+                              icon: Icons.remove, onTap: () => _zoom(1 / 1.6)),
+                          const SizedBox(height: 8),
+                          _MapButton(
+                              icon: Icons.center_focus_strong, onTap: _reset),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MapButton extends StatelessWidget {
+  final IconData icon;
+  final VoidCallback onTap;
+
+  const _MapButton({required this.icon, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.white,
+      elevation: 3,
+      shape: const CircleBorder(),
+      child: IconButton(
+        icon: Icon(icon, color: kBurgundy),
+        onPressed: onTap,
       ),
     );
   }
@@ -1355,6 +1702,7 @@ class RouteScreen extends StatefulWidget {
 class _RouteScreenState extends State<RouteScreen> {
   Room? _from;
   Room? _to;
+  bool _showStartFloor = false;
 
   Future<void> _pick({required bool isFrom}) async {
     final room = await Navigator.of(context).push<Room>(
@@ -1372,6 +1720,7 @@ class _RouteScreenState extends State<RouteScreen> {
       } else {
         _to = room;
       }
+      _showStartFloor = false;
     });
   }
 
@@ -1380,7 +1729,58 @@ class _RouteScreenState extends State<RouteScreen> {
       final tmp = _from;
       _from = _to;
       _to = tmp;
+      _showStartFloor = false;
     });
+  }
+
+  /// Схема маршрута: при разных этажах можно переключаться между стартом и финишем.
+  List<Widget> _planSection(Room from, Room to) {
+    final repo = widget.repo;
+    final sameBuilding = from.buildingId == to.buildingId;
+    final differentFloors = sameBuilding && from.floor != to.floor;
+    final shown = (differentFloors && _showStartFloor) ? from : to;
+    final highlights = {
+      to.id: kHighlightTarget,
+      from.id: kHighlightStart,
+    };
+
+    return [
+      if (differentFloors) ...[
+        Wrap(
+          spacing: 8,
+          children: [
+            ChoiceChip(
+              label: Text('Старт · ${from.floor} этаж'),
+              selected: _showStartFloor,
+              selectedColor: kIconBg,
+              onSelected: (_) => setState(() => _showStartFloor = true),
+            ),
+            ChoiceChip(
+              label: Text('Финиш · ${to.floor} этаж'),
+              selected: !_showStartFloor,
+              selectedColor: kIconBg,
+              onSelected: (_) => setState(() => _showStartFloor = false),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+      ],
+      PlanView(
+        plan: repo.planForRoom(shown),
+        highlights: highlights,
+        onOpen: () => Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => FloorPlanScreen(
+              repo: repo,
+              buildingId: shown.buildingId,
+              initialFloor: shown.floor,
+              highlights: highlights,
+              extraFloors: sameBuilding ? [from.floor, to.floor] : [shown.floor],
+            ),
+          ),
+        ),
+      ),
+    ];
   }
 
   @override
@@ -1452,9 +1852,9 @@ class _RouteScreenState extends State<RouteScreen> {
               style: TextStyle(fontStyle: FontStyle.italic),
             ),
             const SizedBox(height: 16),
-            const _SectionTitle('Схема этажа назначения'),
+            const _SectionTitle('Схема этажа'),
             const SizedBox(height: 8),
-            PlanView(plan: to.plan),
+            ..._planSection(from, to),
           ],
         ],
       ),
