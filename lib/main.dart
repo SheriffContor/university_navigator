@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show rootBundle, SystemUiOverlayStyle;
 import 'package:flutter_svg/flutter_svg.dart';
 
 void main() {
@@ -13,6 +13,7 @@ void main() {
 // ============================================================
 
 const Color kBurgundy = Color(0xFF8B1E3F);
+const Color kBurgundyDark = Color(0xFF7A1935); // зона строки состояния
 const Color kBackground = Color(0xFFF7F7F9);
 const Color kIconBg = Color(0xFFF5E2E7);
 const Color kImageBg = Color(0xFFF1E7EA);
@@ -108,15 +109,235 @@ const List<String> kRoomFiles = [
   'assets/data/rooms_k1_floor5.json',
 ];
 
+/// «Стоимость» подъёма на один этаж, в тех же единицах, что и длина пути на схеме.
+/// Чем больше число, тем охотнее маршрут обходит лишние подъёмы.
+const double kStairsFloorCost = 150.0;
+
+/// Названия лестниц для текстовых подсказок (в родительном падеже).
+/// Метка лестницы задаётся в поле "stairs" графа этажа.
+const Map<String, String> kStairsNames = {
+  'center_left': 'левой центральной лестницы',
+  'center_right': 'правой центральной лестницы',
+  'right_top_1': 'правой верхней лестницы 1',
+  'right_top_2': 'правой верхней лестницы 2',
+  'right_bottom_1': 'правой нижней лестницы 1',
+  'right_bottom_2': 'правой нижней лестницы 2',
+  'left_top_1': 'левой верхней лестницы 1',
+  'left_top_2': 'левой верхней лестницы 2',
+  'left_bottom_1': 'левой нижней лестницы 1',
+  'left_bottom_2': 'левой нижней лестницы 2',
+};
+
+/// Графы проходов (по одному на этаж). По ним строится маршрут.
+/// Если графа для этажа нет, маршрут показывается текстом.
+const List<String> kGraphFiles = [
+  'assets/data/graph_k1_floor5.json',
+];
+
+// ---------------------------------------------------------------------------
+// Граф проходов и маршрут
+// ---------------------------------------------------------------------------
+
+class GraphNode {
+  final String key; // корпус|этаж|id — уникален во всём приложении
+  final String buildingId;
+  final int floor;
+  final double x;
+  final double y;
+  final String stairs; // метка лестницы ('left', 'right'...) или пусто
+
+  const GraphNode({
+    required this.key,
+    required this.buildingId,
+    required this.floor,
+    required this.x,
+    required this.y,
+    required this.stairs,
+  });
+
+  Offset get point => Offset(x, y);
+}
+
+class FloorGraph {
+  final String buildingId;
+  final int floor;
+  final String plan;
+  final List<GraphNode> nodes;
+  final List<List<String>> edges;
+  final Map<String, String> rooms; // id помещения -> id узла внутри этого файла
+  final double scale; // множитель длины, если схемы этажей нарисованы в разном масштабе
+
+  const FloorGraph({
+    required this.buildingId,
+    required this.floor,
+    required this.plan,
+    required this.nodes,
+    required this.edges,
+    required this.rooms,
+    this.scale = 1.0,
+  });
+
+  String keyOf(String nodeId) => '$buildingId|$floor|$nodeId';
+
+  factory FloorGraph.fromJson(Map<String, dynamic> j) {
+    final b = j['building'] as String;
+    final f = (j['floor'] as num).toInt();
+    return FloorGraph(
+      buildingId: b,
+      floor: f,
+      plan: (j['plan'] ?? '') as String,
+      nodes: (j['nodes'] as List<dynamic>).map((e) {
+        final n = e as Map<String, dynamic>;
+        return GraphNode(
+          key: '$b|$f|${n['id']}',
+          buildingId: b,
+          floor: f,
+          x: (n['x'] as num).toDouble(),
+          y: (n['y'] as num).toDouble(),
+          stairs: (n['stairs'] ?? '') as String,
+        );
+      }).toList(),
+      edges: (j['edges'] as List<dynamic>)
+          .map((e) => (e as List<dynamic>).map((x) => x as String).toList())
+          .toList(),
+      rooms: (j['rooms'] as Map<String, dynamic>)
+          .map((k, v) => MapEntry(k, v as String)),
+      scale: (j['scale'] as num?)?.toDouble() ?? 1.0,
+    );
+  }
+}
+
+class _Edge {
+  final String to;
+  final double cost;
+
+  const _Edge(this.to, this.cost);
+}
+
+/// Часть маршрута на одном этаже.
+class RouteSegment {
+  final String buildingId;
+  final int floor;
+  final List<Offset> points;
+  final String leavesVia; // метка лестницы, по которой уходим с этажа ('' — конец)
+
+  const RouteSegment({
+    required this.buildingId,
+    required this.floor,
+    required this.points,
+    required this.leavesVia,
+  });
+}
+
+/// Что нарисовать поверх схемы: линия маршрута, старт, финиш, лестницы.
+class PlanOverlay {
+  final List<List<Offset>> lines;
+  final Offset? start;
+  final Offset? end;
+  final List<Offset> stairs;
+
+  const PlanOverlay({
+    this.lines = const [],
+    this.start,
+    this.end,
+    this.stairs = const [],
+  });
+
+  bool get isEmpty => lines.isEmpty;
+
+  static String _n(double v) => v.toStringAsFixed(1);
+
+  /// Фрагмент SVG, который добавляется в конец схемы.
+  String toSvg() {
+    final b = StringBuffer();
+    for (final line in lines) {
+      if (line.length < 2) continue;
+      final d = StringBuffer('M ${_n(line.first.dx)} ${_n(line.first.dy)}');
+      for (final p in line.skip(1)) {
+        d.write(' L ${_n(p.dx)} ${_n(p.dy)}');
+      }
+      b.write('<path d="$d" fill="none" stroke="#1565C0" stroke-width="7" '
+          'stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.9"/>');
+    }
+    for (final p in stairs) {
+      b.write('<circle cx="${_n(p.dx)}" cy="${_n(p.dy)}" r="10" fill="#F57C00" '
+          'stroke="#FFFFFF" stroke-width="3"/>');
+    }
+    final s = start;
+    if (s != null) {
+      b.write('<circle cx="${_n(s.dx)}" cy="${_n(s.dy)}" r="11" fill="#2E7D32" '
+          'stroke="#FFFFFF" stroke-width="3"/>');
+    }
+    final e = end;
+    if (e != null) {
+      b.write('<circle cx="${_n(e.dx)}" cy="${_n(e.dy)}" r="11" '
+          'fill="$kHighlightTarget" stroke="#FFFFFF" stroke-width="3"/>');
+    }
+    return b.toString();
+  }
+}
+
+class RoutePath {
+  final List<RouteSegment> segments;
+
+  const RoutePath(this.segments);
+
+  String get buildingId => segments.first.buildingId;
+
+  /// Этажи по порядку прохождения маршрута.
+  List<int> get floors {
+    final out = <int>[];
+    for (final s in segments) {
+      if (!out.contains(s.floor)) out.add(s.floor);
+    }
+    return out;
+  }
+
+  PlanOverlay overlayFor(int floor) {
+    final lines = <List<Offset>>[];
+    final stairs = <Offset>[];
+    Offset? start;
+    Offset? end;
+    for (var i = 0; i < segments.length; i++) {
+      final s = segments[i];
+      if (s.floor != floor || s.points.isEmpty) continue;
+      lines.add(s.points);
+      if (i == 0) {
+        start = s.points.first;
+      } else {
+        stairs.add(s.points.first);
+      }
+      if (i == segments.length - 1) {
+        end = s.points.last;
+      } else {
+        stairs.add(s.points.last);
+      }
+    }
+    return PlanOverlay(lines: lines, start: start, end: end, stairs: stairs);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Данные приложения
+// ---------------------------------------------------------------------------
+
 class DataRepository {
   final List<Building> buildings;
   final List<Room> rooms;
+  final List<FloorGraph> graphs;
 
-  DataRepository(this.buildings, this.rooms);
+  final Map<String, GraphNode> _nodes = {};
+  final Map<String, List<_Edge>> _adj = {};
+  final Map<String, String> _roomNode = {};
+
+  DataRepository(this.buildings, this.rooms, [this.graphs = const []]) {
+    _buildGraph();
+  }
 
   static Future<DataRepository> load() async {
     final b = jsonDecode(await rootBundle.loadString('assets/data/buildings.json'))
         as List<dynamic>;
+
     final rooms = <Room>[];
     for (final path in kRoomFiles) {
       final list = jsonDecode(await rootBundle.loadString(path)) as List<dynamic>;
@@ -124,10 +345,121 @@ class DataRepository {
         list.map((e) => Room.fromJson(e as Map<String, dynamic>)),
       );
     }
+
+    final graphs = <FloorGraph>[];
+    for (final path in kGraphFiles) {
+      try {
+        final j =
+            jsonDecode(await rootBundle.loadString(path)) as Map<String, dynamic>;
+        graphs.add(FloorGraph.fromJson(j));
+      } catch (_) {
+        // Граф необязателен: без него маршрут показывается текстом.
+      }
+    }
+
     return DataRepository(
       b.map((e) => Building.fromJson(e as Map<String, dynamic>)).toList(),
       rooms,
+      graphs,
     );
+  }
+
+  void _link(String a, String b, double cost) {
+    (_adj[a] ??= []).add(_Edge(b, cost));
+    (_adj[b] ??= []).add(_Edge(a, cost));
+  }
+
+  void _buildGraph() {
+    for (final g in graphs) {
+      for (final n in g.nodes) {
+        _nodes[n.key] = n;
+      }
+      for (final e in g.edges) {
+        final a = _nodes[g.keyOf(e[0])];
+        final b = _nodes[g.keyOf(e[1])];
+        if (a == null || b == null) continue;
+        _link(a.key, b.key, (a.point - b.point).distance * g.scale);
+      }
+      g.rooms.forEach((roomId, nodeId) => _roomNode[roomId] = g.keyOf(nodeId));
+    }
+
+    // Одноимённые лестницы соседних этажей соединяем между собой.
+    final byTag = <String, List<GraphNode>>{};
+    for (final n in _nodes.values) {
+      if (n.stairs.isEmpty) continue;
+      (byTag['${n.buildingId}|${n.stairs}'] ??= []).add(n);
+    }
+    for (final list in byTag.values) {
+      list.sort((a, b) => a.floor.compareTo(b.floor));
+      for (var i = 0; i + 1 < list.length; i++) {
+        final diff = (list[i + 1].floor - list[i].floor).abs();
+        _link(list[i].key, list[i + 1].key, kStairsFloorCost * diff);
+      }
+    }
+  }
+
+  /// Кратчайший путь между двумя помещениями или null, если графа нет.
+  RoutePath? findRoute(String fromRoomId, String toRoomId) {
+    final start = _roomNode[fromRoomId];
+    final goal = _roomNode[toRoomId];
+    if (start == null || goal == null) return null;
+
+    final dist = <String, double>{start: 0};
+    final prev = <String, String>{};
+    final done = <String>{};
+
+    while (true) {
+      String? u;
+      var best = double.infinity;
+      for (final en in dist.entries) {
+        if (!done.contains(en.key) && en.value < best) {
+          u = en.key;
+          best = en.value;
+        }
+      }
+      if (u == null) return null;
+      if (u == goal) break;
+      done.add(u);
+      for (final e in _adj[u] ?? const <_Edge>[]) {
+        final nd = best + e.cost;
+        if (nd < (dist[e.to] ?? double.infinity)) {
+          dist[e.to] = nd;
+          prev[e.to] = u;
+        }
+      }
+    }
+
+    final keys = <String>[goal];
+    while (keys.last != start) {
+      keys.add(prev[keys.last]!);
+    }
+    final ordered = keys.reversed.map((k) => _nodes[k]!).toList();
+
+    final segments = <RouteSegment>[];
+    var points = <Offset>[];
+    for (var i = 0; i < ordered.length; i++) {
+      final n = ordered[i];
+      if (i > 0) {
+        final p = ordered[i - 1];
+        if (n.floor != p.floor || n.buildingId != p.buildingId) {
+          segments.add(RouteSegment(
+            buildingId: p.buildingId,
+            floor: p.floor,
+            points: points,
+            leavesVia: p.stairs,
+          ));
+          points = <Offset>[];
+        }
+      }
+      points.add(n.point);
+    }
+    segments.add(RouteSegment(
+      buildingId: ordered.last.buildingId,
+      floor: ordered.last.floor,
+      points: points,
+      leavesVia: '',
+    ));
+    return RoutePath(segments);
   }
 
   Building? buildingById(String id) {
@@ -137,11 +469,16 @@ class DataRepository {
     return null;
   }
 
-  /// Файл схемы для этажа корпуса (берётся у любого помещения этого этажа).
+  /// Файл схемы для этажа корпуса (у помещения этого этажа или в графе).
   String? planFor(String buildingId, int floor) {
     for (final r in rooms) {
       if (r.buildingId == buildingId && r.floor == floor && r.plan.isNotEmpty) {
         return r.plan;
+      }
+    }
+    for (final g in graphs) {
+      if (g.buildingId == buildingId && g.floor == floor && g.plan.isNotEmpty) {
+        return g.plan;
       }
     }
     return null;
@@ -156,6 +493,9 @@ class DataRepository {
     final floors = <int>{};
     for (final r in rooms) {
       if (r.buildingId == buildingId && r.plan.isNotEmpty) floors.add(r.floor);
+    }
+    for (final g in graphs) {
+      if (g.buildingId == buildingId && g.plan.isNotEmpty) floors.add(g.floor);
     }
     return floors.toList()..sort((a, b) => b.compareTo(a));
   }
@@ -263,13 +603,20 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: kBackground,
-      body: SafeArea(
-        bottom: false,
+      body: AnnotatedRegion<SystemUiOverlayStyle>(
+        // На главной шапка бордовая — значки строки состояния делаем светлыми.
+        value: (selectedIndex == 0
+                ? SystemUiOverlayStyle.light
+                : SystemUiOverlayStyle.dark)
+            .copyWith(statusBarColor: Colors.transparent),
         child: selectedIndex == 0
             ? _buildHome()
-            : _ComingSoon(
-                label: const ['Главная', 'Карта', 'Избранное', 'Профиль']
-                    [selectedIndex],
+            : SafeArea(
+                bottom: false,
+                child: _ComingSoon(
+                  label: const ['Главная', 'Карта', 'Избранное', 'Профиль']
+                      [selectedIndex],
+                ),
               ),
       ),
       bottomNavigationBar: NavigationBar(
@@ -546,15 +893,18 @@ class _HeaderWithSearch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Высота строки состояния (часы, батарея): шапка рисуется и под ней.
+    final top = MediaQuery.of(context).padding.top;
+
     return SizedBox(
       // Высота всего блока вместе с поиском.
-      height: 260,
+      height: 260 + top,
       child: Stack(
         clipBehavior: Clip.none,
         children: [
           // ---- Бордовая шапка ----
           Container(
-            height: 210,
+            height: 210 + top,
             decoration: const BoxDecoration(
               color: kBurgundy,
               borderRadius: BorderRadius.only(
@@ -565,11 +915,19 @@ class _HeaderWithSearch extends StatelessWidget {
             child: Stack(
               clipBehavior: Clip.hardEdge,
               children: [
+                // Зона строки состояния: однотонная, чуть темнее шапки
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: top,
+                  child: const ColoredBox(color: kBurgundyDark),
+                ),
                 // Декоративная звезда
-                const Positioned(
+                Positioned(
                   right: -22,
-                  top: 3,
-                  child: Opacity(
+                  top: 3 + top,
+                  child: const Opacity(
                     opacity: 0.13,
                     child: Icon(Icons.star_outline,
                         size: 118, color: Colors.white),
@@ -594,9 +952,9 @@ class _HeaderWithSearch extends StatelessWidget {
                   ),
                 ),
                 // Содержимое шапки
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(22, 14, 22, 0),
-                  child: Column(
+                Padding(
+                  padding: EdgeInsets.fromLTRB(22, 14 + top, 22, 0),
+                  child: const Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Row(
@@ -659,7 +1017,7 @@ class _HeaderWithSearch extends StatelessWidget {
           Positioned(
             left: 20,
             right: 20,
-            top: 178,
+            top: 178 + top,
             child: Material(
               elevation: 5,
               shadowColor: Colors.black26,
@@ -1261,11 +1619,13 @@ class RoomScreen extends StatelessWidget {
 class PlanContent extends StatefulWidget {
   final String plan;
   final Map<String, String> highlights;
+  final PlanOverlay? overlay;
 
   const PlanContent({
     super.key,
     required this.plan,
     this.highlights = const {},
+    this.overlay,
   });
 
   @override
@@ -1304,6 +1664,15 @@ class _PlanContentState extends State<PlanContent> {
     return out;
   }
 
+  /// Добавляет в конец схемы линию маршрута и отметки.
+  String _applyOverlay(String svg) {
+    final overlay = widget.overlay;
+    if (overlay == null || overlay.isEmpty) return svg;
+    final i = svg.lastIndexOf('</svg>');
+    if (i < 0) return svg;
+    return svg.substring(0, i) + overlay.toSvg() + svg.substring(i);
+  }
+
   double _aspectRatio(String svg) {
     final m = RegExp(r'viewBox="[\d.\-]+[ ,]+[\d.\-]+[ ,]+([\d.]+)[ ,]+([\d.]+)"')
         .firstMatch(svg);
@@ -1338,7 +1707,7 @@ class _PlanContentState extends State<PlanContent> {
               child: Center(child: CircularProgressIndicator()),
             );
           }
-          final svg = _applyHighlights(snap.data!);
+          final svg = _applyOverlay(_applyHighlights(snap.data!));
           return AspectRatio(
             aspectRatio: _aspectRatio(svg),
             child: SvgPicture.string(svg, fit: BoxFit.contain),
@@ -1358,12 +1727,14 @@ class _PlanContentState extends State<PlanContent> {
 class PlanView extends StatelessWidget {
   final String plan;
   final Map<String, String> highlights;
+  final PlanOverlay? overlay;
   final VoidCallback? onOpen;
 
   const PlanView({
     super.key,
     required this.plan,
     this.highlights = const {},
+    this.overlay,
     this.onOpen,
   });
 
@@ -1373,7 +1744,11 @@ class PlanView extends StatelessWidget {
       borderRadius: BorderRadius.circular(16),
       child: Container(
         color: Colors.white,
-        child: PlanContent(plan: plan, highlights: highlights),
+        child: PlanContent(
+          plan: plan,
+          highlights: highlights,
+          overlay: overlay,
+        ),
       ),
     );
 
@@ -1410,6 +1785,7 @@ class FloorPlanScreen extends StatefulWidget {
   final int initialFloor;
   final Map<String, String> highlights;
   final List<int> extraFloors;
+  final RoutePath? route;
 
   const FloorPlanScreen({
     super.key,
@@ -1418,6 +1794,7 @@ class FloorPlanScreen extends StatefulWidget {
     required this.initialFloor,
     this.highlights = const {},
     this.extraFloors = const [],
+    this.route,
   });
 
   @override
@@ -1520,6 +1897,11 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
                             key: ValueKey(plan),
                             plan: plan,
                             highlights: widget.highlights,
+                            overlay: (widget.route != null &&
+                                    widget.route!.buildingId ==
+                                        widget.buildingId)
+                                ? widget.route!.overlayFor(_floor)
+                                : null,
                           ),
                         ),
                       ),
@@ -1628,10 +2010,16 @@ class RouteStep {
 /// Пока это простые текстовые подсказки по этажам и корпусам.
 /// Позже здесь появится поиск пути по графу здания (двери, коридоры, лестницы).
 class RoutePlanner {
-  static List<RouteStep> plan(DataRepository repo, Room from, Room to) {
+  static List<RouteStep> plan(
+    DataRepository repo,
+    Room from,
+    Room to, {
+    RoutePath? path,
+  }) {
     if (from.id == to.id) {
       return const [RouteStep(Icons.check_circle_outline, 'Вы уже на месте')];
     }
+    if (path != null) return _fromPath(path, from, to);
 
     final steps = <RouteStep>[];
     final fromBuilding = repo.buildingById(from.buildingId);
@@ -1673,6 +2061,47 @@ class RoutePlanner {
     return steps;
   }
 
+  /// Шаги по маршруту, найденному в графе проходов.
+  static List<RouteStep> _fromPath(RoutePath path, Room from, Room to) {
+    final steps = <RouteStep>[
+      RouteStep(
+        Icons.logout,
+        from.type == 'Вход'
+            ? 'Начните от места «${from.title}»'
+            : 'Выйдите из ${from.title} в коридор',
+      ),
+    ];
+
+    final segs = path.segments;
+    var i = 0;
+    while (i + 1 < segs.length) {
+      final a = segs[i];
+      var j = i + 1;
+      // Промежуточные этажи, где вы только проходите по той же лестнице, объединяем.
+      while (j + 1 < segs.length &&
+          segs[j].points.length == 1 &&
+          segs[j].leavesVia == a.leavesVia) {
+        j++;
+      }
+      final b = segs[j];
+      final verb = b.floor > a.floor ? 'поднимитесь' : 'спуститесь';
+      steps.add(RouteStep(
+        Icons.stairs_outlined,
+        'Дойдите до ${_stairsPhrase(a.leavesVia)} и $verb на ${b.floor} этаж',
+      ));
+      i = j;
+    }
+
+    steps.add(RouteStep(
+      Icons.directions_walk,
+      'Пройдите по коридору к ${to.title}',
+    ));
+    steps.add(RouteStep(Icons.flag_outlined, 'Вы на месте: ${to.title}'));
+    return steps;
+  }
+
+  static String _stairsPhrase(String tag) => kStairsNames[tag] ?? 'лестницы';
+
   /// Ориентир «от центрального входа» для случая, когда старт не у входа.
   static String? entranceHint(Room from, Room to) {
     if (from.type == 'Вход' || to.howToFind.isEmpty) return null;
@@ -1702,7 +2131,7 @@ class RouteScreen extends StatefulWidget {
 class _RouteScreenState extends State<RouteScreen> {
   Room? _from;
   Room? _to;
-  bool _showStartFloor = false;
+  int? _shownFloor;
 
   Future<void> _pick({required bool isFrom}) async {
     final room = await Navigator.of(context).push<Room>(
@@ -1720,7 +2149,7 @@ class _RouteScreenState extends State<RouteScreen> {
       } else {
         _to = room;
       }
-      _showStartFloor = false;
+      _shownFloor = null;
     });
   }
 
@@ -1729,53 +2158,71 @@ class _RouteScreenState extends State<RouteScreen> {
       final tmp = _from;
       _from = _to;
       _to = tmp;
-      _showStartFloor = false;
+      _shownFloor = null;
     });
   }
 
-  /// Схема маршрута: при разных этажах можно переключаться между стартом и финишем.
-  List<Widget> _planSection(Room from, Room to) {
+  /// Схема маршрута: если путь идёт по нескольким этажам, их можно переключать.
+  List<Widget> _planSection(Room from, Room to, RoutePath? path) {
     final repo = widget.repo;
     final sameBuilding = from.buildingId == to.buildingId;
-    final differentFloors = sameBuilding && from.floor != to.floor;
-    final shown = (differentFloors && _showStartFloor) ? from : to;
+    final buildingId = path?.buildingId ?? to.buildingId;
+
+    final List<int> floors;
+    if (path != null) {
+      floors = path.floors;
+    } else if (sameBuilding && from.floor != to.floor) {
+      floors = [from.floor, to.floor];
+    } else {
+      floors = [to.floor];
+    }
+
+    final chosen = _shownFloor;
+    final shown = (chosen != null && floors.contains(chosen))
+        ? chosen
+        : (path != null ? floors.first : floors.last);
+    final plan = repo.planFor(buildingId, shown) ?? '';
     final highlights = {
       to.id: kHighlightTarget,
       from.id: kHighlightStart,
     };
 
+    String label(int i) {
+      final f = floors[i];
+      if (i == 0) return 'Старт · $f этаж';
+      if (i == floors.length - 1) return 'Финиш · $f этаж';
+      return '$f этаж';
+    }
+
     return [
-      if (differentFloors) ...[
+      if (floors.length > 1) ...[
         Wrap(
           spacing: 8,
           children: [
-            ChoiceChip(
-              label: Text('Старт · ${from.floor} этаж'),
-              selected: _showStartFloor,
-              selectedColor: kIconBg,
-              onSelected: (_) => setState(() => _showStartFloor = true),
-            ),
-            ChoiceChip(
-              label: Text('Финиш · ${to.floor} этаж'),
-              selected: !_showStartFloor,
-              selectedColor: kIconBg,
-              onSelected: (_) => setState(() => _showStartFloor = false),
-            ),
+            for (var i = 0; i < floors.length; i++)
+              ChoiceChip(
+                label: Text(label(i)),
+                selected: floors[i] == shown,
+                selectedColor: kIconBg,
+                onSelected: (_) => setState(() => _shownFloor = floors[i]),
+              ),
           ],
         ),
         const SizedBox(height: 8),
       ],
       PlanView(
-        plan: repo.planForRoom(shown),
+        plan: plan,
         highlights: highlights,
+        overlay: path?.overlayFor(shown),
         onOpen: () => Navigator.of(context).push(
           MaterialPageRoute(
             builder: (_) => FloorPlanScreen(
               repo: repo,
-              buildingId: shown.buildingId,
-              initialFloor: shown.floor,
+              buildingId: buildingId,
+              initialFloor: shown,
               highlights: highlights,
-              extraFloors: sameBuilding ? [from.floor, to.floor] : [shown.floor],
+              extraFloors: floors,
+              route: path,
             ),
           ),
         ),
@@ -1787,8 +2234,11 @@ class _RouteScreenState extends State<RouteScreen> {
   Widget build(BuildContext context) {
     final from = _from;
     final to = _to;
+    final path = (from != null && to != null)
+        ? widget.repo.findRoute(from.id, to.id)
+        : null;
     final steps = (from != null && to != null)
-        ? RoutePlanner.plan(widget.repo, from, to)
+        ? RoutePlanner.plan(widget.repo, from, to, path: path)
         : null;
 
     return Scaffold(
@@ -1846,15 +2296,17 @@ class _RouteScreenState extends State<RouteScreen> {
                   '${RoutePlanner.entranceHint(from, to)}',
                 ),
               ),
-            const SizedBox(height: 8),
-            const Text(
-              'Подробный маршрут по схеме здания появится позже.',
-              style: TextStyle(fontStyle: FontStyle.italic),
-            ),
+            if (path == null) ...[
+              const SizedBox(height: 8),
+              const Text(
+                'Линия маршрута на схеме появится, когда для этажа будет готов граф проходов.',
+                style: TextStyle(fontStyle: FontStyle.italic),
+              ),
+            ],
             const SizedBox(height: 16),
             const _SectionTitle('Схема этажа'),
             const SizedBox(height: 8),
-            ..._planSection(from, to),
+            ..._planSection(from, to, path),
           ],
         ],
       ),
