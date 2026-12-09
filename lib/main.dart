@@ -1778,8 +1778,174 @@ class PlanView extends StatelessWidget {
   }
 }
 
-/// Схема на весь экран: масштаб (щипок, двойное касание, кнопки) и переключение этажей.
-class FloorPlanScreen extends StatefulWidget {
+/// Схема с масштабом (щипок, двойное касание, кнопки), переключением этажей
+/// и линией маршрута. Используется на экране «Маршрут» и в режиме «на весь экран».
+class PlanViewer extends StatefulWidget {
+  final DataRepository repo;
+  final String buildingId;
+  final List<int> floors; // этажи для переключателя, в нужном порядке
+  final int initialFloor;
+  final Map<String, String> highlights;
+  final RoutePath? route;
+  final String Function(int floor)? labelFor;
+
+  /// Когда ключ меняется, схема возвращается на начальный этаж и масштаб.
+  final Object? resetKey;
+
+  const PlanViewer({
+    super.key,
+    required this.repo,
+    required this.buildingId,
+    required this.floors,
+    required this.initialFloor,
+    this.highlights = const {},
+    this.route,
+    this.labelFor,
+    this.resetKey,
+  });
+
+  @override
+  State<PlanViewer> createState() => _PlanViewerState();
+}
+
+class _PlanViewerState extends State<PlanViewer> {
+  final TransformationController _controller = TransformationController();
+  late int _floor = widget.initialFloor;
+  Size _viewport = Size.zero;
+  Offset _doubleTapPos = Offset.zero;
+
+  @override
+  void didUpdateWidget(PlanViewer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.resetKey != widget.resetKey ||
+        oldWidget.initialFloor != widget.initialFloor) {
+      _floor = widget.initialFloor;
+      _reset();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _reset() => _controller.value = Matrix4.identity();
+
+  /// Меняет масштаб вокруг точки [focal] (по умолчанию — центр экрана).
+  void _zoom(double factor, [Offset? focal]) {
+    final current = _controller.value.getMaxScaleOnAxis();
+    final target = (current * factor).clamp(1.0, 8.0).toDouble();
+    if (target <= 1.0001) {
+      _reset();
+      return;
+    }
+    final f = target / current;
+    final c = focal ?? Offset(_viewport.width / 2, _viewport.height / 2);
+    _controller.value = Matrix4.translationValues(c.dx, c.dy, 0) *
+        Matrix4.diagonal3Values(f, f, 1) *
+        Matrix4.translationValues(-c.dx, -c.dy, 0) *
+        _controller.value;
+  }
+
+  void _onDoubleTap() {
+    if (_controller.value.getMaxScaleOnAxis() > 1.1) {
+      _reset();
+    } else {
+      _zoom(2.5, _doubleTapPos);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final floors = widget.floors;
+    final floor = floors.contains(_floor) ? _floor : widget.initialFloor;
+    final plan = widget.repo.planFor(widget.buildingId, floor) ?? '';
+    final route = widget.route;
+    final overlay = (route != null && route.buildingId == widget.buildingId)
+        ? route.overlayFor(floor)
+        : null;
+
+    return Column(
+      children: [
+        if (floors.length > 1)
+          SizedBox(
+            height: 56,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              children: [
+                for (final f in floors)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(widget.labelFor?.call(f) ?? '$f этаж'),
+                      selected: f == floor,
+                      selectedColor: kIconBg,
+                      onSelected: (_) {
+                        setState(() => _floor = f);
+                        _reset();
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        Expanded(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              _viewport = constraints.biggest;
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  const Positioned.fill(
+                    child: ColoredBox(color: Colors.white),
+                  ),
+                  GestureDetector(
+                    onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
+                    onDoubleTap: _onDoubleTap,
+                    child: InteractiveViewer(
+                      transformationController: _controller,
+                      minScale: 1,
+                      maxScale: 8,
+                      boundaryMargin: const EdgeInsets.all(24),
+                      child: Center(
+                        child: PlanContent(
+                          key: ValueKey(plan),
+                          plan: plan,
+                          highlights: widget.highlights,
+                          overlay: overlay,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    right: 12,
+                    bottom: 12,
+                    child: Column(
+                      children: [
+                        _MapButton(icon: Icons.add, onTap: () => _zoom(1.6)),
+                        const SizedBox(height: 8),
+                        _MapButton(
+                            icon: Icons.remove, onTap: () => _zoom(1 / 1.6)),
+                        const SizedBox(height: 8),
+                        _MapButton(
+                            icon: Icons.center_focus_strong, onTap: _reset),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Схема на весь экран (открывается из карточки помещения).
+class FloorPlanScreen extends StatelessWidget {
   final DataRepository repo;
   final String buildingId;
   final int initialFloor;
@@ -1798,135 +1964,24 @@ class FloorPlanScreen extends StatefulWidget {
   });
 
   @override
-  State<FloorPlanScreen> createState() => _FloorPlanScreenState();
-}
-
-class _FloorPlanScreenState extends State<FloorPlanScreen> {
-  final TransformationController _controller = TransformationController();
-  late int _floor = widget.initialFloor;
-  Size _viewport = Size.zero;
-
-  late final List<int> _floors = (<int>{
-    ...widget.repo.floorsWithPlan(widget.buildingId),
-    ...widget.extraFloors,
-    widget.initialFloor,
-  }.toList()
-    ..sort((a, b) => b.compareTo(a)));
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _reset() => _controller.value = Matrix4.identity();
-
-  void _zoom(double factor) {
-    final current = _controller.value.getMaxScaleOnAxis();
-    final target = (current * factor).clamp(1.0, 8.0).toDouble();
-    if (target <= 1.0001) {
-      _reset();
-      return;
-    }
-    final f = target / current;
-    final c = Offset(_viewport.width / 2, _viewport.height / 2);
-    _controller.value = Matrix4.translationValues(c.dx, c.dy, 0) *
-        Matrix4.diagonal3Values(f, f, 1) *
-        Matrix4.translationValues(-c.dx, -c.dy, 0) *
-        _controller.value;
-  }
-
-  void _onDoubleTap() {
-    if (_controller.value.getMaxScaleOnAxis() > 1.1) {
-      _reset();
-    } else {
-      _zoom(2.5);
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final building = widget.repo.buildingById(widget.buildingId);
-    final plan = widget.repo.planFor(widget.buildingId, _floor) ?? '';
+    final building = repo.buildingById(buildingId);
+    final floors = (<int>{
+      ...repo.floorsWithPlan(buildingId),
+      ...extraFloors,
+      initialFloor,
+    }.toList()
+      ..sort((a, b) => b.compareTo(a)));
 
     return Scaffold(
       appBar: AppBar(title: Text(building?.name ?? 'Схема этажа')),
-      body: Column(
-        children: [
-          if (_floors.length > 1)
-            SizedBox(
-              height: 56,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                children: [
-                  for (final f in _floors)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text('$f этаж'),
-                        selected: f == _floor,
-                        selectedColor: kIconBg,
-                        onSelected: (_) {
-                          setState(() => _floor = f);
-                          _reset();
-                        },
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                _viewport = constraints.biggest;
-                return Stack(
-                  children: [
-                    const Positioned.fill(
-                      child: ColoredBox(color: Colors.white),
-                    ),
-                    GestureDetector(
-                      onDoubleTap: _onDoubleTap,
-                      child: InteractiveViewer(
-                        transformationController: _controller,
-                        minScale: 1,
-                        maxScale: 8,
-                        boundaryMargin: const EdgeInsets.all(24),
-                        child: Center(
-                          child: PlanContent(
-                            key: ValueKey(plan),
-                            plan: plan,
-                            highlights: widget.highlights,
-                            overlay: (widget.route != null &&
-                                    widget.route!.buildingId ==
-                                        widget.buildingId)
-                                ? widget.route!.overlayFor(_floor)
-                                : null,
-                          ),
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      right: 12,
-                      bottom: 12,
-                      child: Column(
-                        children: [
-                          _MapButton(icon: Icons.add, onTap: () => _zoom(1.6)),
-                          const SizedBox(height: 8),
-                          _MapButton(
-                              icon: Icons.remove, onTap: () => _zoom(1 / 1.6)),
-                          const SizedBox(height: 8),
-                          _MapButton(
-                              icon: Icons.center_focus_strong, onTap: _reset),
-                        ],
-                      ),
-                    ),
-                  ],
-                );
-              },
-            ),
-          ),
-        ],
+      body: PlanViewer(
+        repo: repo,
+        buildingId: buildingId,
+        floors: floors,
+        initialFloor: initialFloor,
+        highlights: highlights,
+        route: route,
       ),
     );
   }
@@ -2131,7 +2186,16 @@ class RouteScreen extends StatefulWidget {
 class _RouteScreenState extends State<RouteScreen> {
   Room? _from;
   Room? _to;
-  int? _shownFloor;
+  RoutePath? _path;
+  bool _expanded = true; // развёрнута ли информационная зона
+
+  void _recompute() {
+    final from = _from;
+    final to = _to;
+    _path = (from != null && to != null && from.id != to.id)
+        ? widget.repo.findRoute(from.id, to.id)
+        : null;
+  }
 
   Future<void> _pick({required bool isFrom}) async {
     final room = await Navigator.of(context).push<Room>(
@@ -2149,7 +2213,7 @@ class _RouteScreenState extends State<RouteScreen> {
       } else {
         _to = room;
       }
-      _shownFloor = null;
+      _recompute();
     });
   }
 
@@ -2158,13 +2222,48 @@ class _RouteScreenState extends State<RouteScreen> {
       final tmp = _from;
       _from = _to;
       _to = tmp;
-      _shownFloor = null;
+      _recompute();
     });
   }
 
-  /// Схема маршрута: если путь идёт по нескольким этажам, их можно переключать.
-  List<Widget> _planSection(Room from, Room to, RoutePath? path) {
-    final repo = widget.repo;
+  @override
+  Widget build(BuildContext context) {
+    final from = _from;
+    final to = _to;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Маршрут')),
+      // Порядок снизу вверх: сначала карта, затем панель — так тень панели
+      // ложится поверх карты.
+      body: Column(
+        verticalDirection: VerticalDirection.up,
+        children: [
+          Expanded(child: _buildMap(from, to)),
+          _buildPanel(from, to),
+        ],
+      ),
+    );
+  }
+
+  // ---- Карта ----
+
+  Widget _buildMap(Room? from, Room? to) {
+    if (from == null || to == null) {
+      return const ColoredBox(
+        color: Colors.white,
+        child: Center(
+          child: Padding(
+            padding: EdgeInsets.all(24),
+            child: Text(
+              'Выберите, где вы находитесь и куда нужно попасть',
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
+      );
+    }
+
+    final path = _path;
     final sameBuilding = from.buildingId == to.buildingId;
     final buildingId = path?.buildingId ?? to.buildingId;
 
@@ -2177,139 +2276,177 @@ class _RouteScreenState extends State<RouteScreen> {
       floors = [to.floor];
     }
 
-    final chosen = _shownFloor;
-    final shown = (chosen != null && floors.contains(chosen))
-        ? chosen
-        : (path != null ? floors.first : floors.last);
-    final plan = repo.planFor(buildingId, shown) ?? '';
-    final highlights = {
-      to.id: kHighlightTarget,
-      from.id: kHighlightStart,
-    };
-
-    String label(int i) {
-      final f = floors[i];
-      if (i == 0) return 'Старт · $f этаж';
-      if (i == floors.length - 1) return 'Финиш · $f этаж';
+    String label(int f) {
+      final i = floors.indexOf(f);
+      if (floors.length > 1) {
+        if (i == 0) return 'Старт · $f этаж';
+        if (i == floors.length - 1) return 'Финиш · $f этаж';
+      }
       return '$f этаж';
     }
 
-    return [
-      if (floors.length > 1) ...[
-        Wrap(
-          spacing: 8,
-          children: [
-            for (var i = 0; i < floors.length; i++)
-              ChoiceChip(
-                label: Text(label(i)),
-                selected: floors[i] == shown,
-                selectedColor: kIconBg,
-                onSelected: (_) => setState(() => _shownFloor = floors[i]),
-              ),
-          ],
-        ),
-        const SizedBox(height: 8),
-      ],
-      PlanView(
-        plan: plan,
-        highlights: highlights,
-        overlay: path?.overlayFor(shown),
-        onOpen: () => Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => FloorPlanScreen(
-              repo: repo,
-              buildingId: buildingId,
-              initialFloor: shown,
-              highlights: highlights,
-              extraFloors: floors,
-              route: path,
-            ),
-          ),
-        ),
-      ),
-    ];
+    return PlanViewer(
+      repo: widget.repo,
+      buildingId: buildingId,
+      floors: floors,
+      initialFloor: path != null ? floors.first : floors.last,
+      highlights: {
+        to.id: kHighlightTarget,
+        from.id: kHighlightStart,
+      },
+      route: path,
+      labelFor: label,
+      resetKey: '${from.id}>${to.id}',
+    );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final from = _from;
-    final to = _to;
-    final path = (from != null && to != null)
-        ? widget.repo.findRoute(from.id, to.id)
-        : null;
-    final steps = (from != null && to != null)
-        ? RoutePlanner.plan(widget.repo, from, to, path: path)
-        : null;
+  // ---- Информационная зона ----
 
-    return Scaffold(
-      appBar: AppBar(title: const Text('Маршрут')),
-      body: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          Row(
+  Widget _buildPanel(Room? from, Room? to) {
+    final maxHeight = MediaQuery.of(context).size.height * 0.5;
+
+    final Widget content;
+    if (_expanded) {
+      content = ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: _buildPanelBody(from, to),
+        ),
+      );
+    } else {
+      content = InkWell(
+        onTap: () => setState(() => _expanded = true),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+          child: Row(
             children: [
+              const Icon(Icons.route, color: kBurgundy),
+              const SizedBox(width: 12),
               Expanded(
-                child: Column(
-                  children: [
-                    _PlaceField(
-                      icon: Icons.my_location,
-                      label: 'Где вы сейчас',
-                      hint: 'Укажите аудиторию рядом с вами',
-                      room: from,
-                      onTap: () => _pick(isFrom: true),
-                    ),
-                    const SizedBox(height: 12),
-                    _PlaceField(
-                      icon: Icons.flag_outlined,
-                      label: 'Куда идти',
-                      hint: 'Укажите нужную аудиторию',
-                      room: to,
-                      onTap: () => _pick(isFrom: false),
-                    ),
-                  ],
+                child: Text(
+                  (from != null && to != null)
+                      ? '${from.title}  →  ${to.title}'
+                      : 'Выберите, откуда и куда',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-              IconButton(
-                tooltip: 'Поменять местами',
-                icon: const Icon(Icons.swap_vert, color: kBurgundy),
-                onPressed: (from == null && to == null) ? null : _swap,
               ),
             ],
           ),
-          const SizedBox(height: 24),
-          if (steps == null)
-            const Text('Выберите, где вы находитесь и куда нужно попасть.')
-          else ...[
-            const _SectionTitle('Как пройти'),
-            const SizedBox(height: 8),
-            for (final s in steps)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(s.icon, color: kBurgundy),
-                title: Text(s.text),
+        ),
+      );
+    }
+
+    return Material(
+      color: Colors.white,
+      elevation: 6,
+      shadowColor: Colors.black38,
+      borderRadius: const BorderRadius.vertical(bottom: Radius.circular(24)),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AnimatedSize(
+            duration: const Duration(milliseconds: 250),
+            curve: Curves.easeInOut,
+            alignment: Alignment.topCenter,
+            child: content,
+          ),
+          // Ручка: нажатие или свайп сворачивают и разворачивают панель.
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => setState(() => _expanded = !_expanded),
+            onVerticalDragEnd: (d) {
+              final v = d.primaryVelocity ?? 0;
+              if (v < -200) setState(() => _expanded = false);
+              if (v > 200) setState(() => _expanded = true);
+            },
+            child: SizedBox(
+              height: 30,
+              width: double.infinity,
+              child: Icon(
+                _expanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down,
+                color: Colors.grey.shade600,
               ),
-            if (RoutePlanner.entranceHint(from!, to!) != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(
-                  'Если идёте от центрального входа: '
-                  '${RoutePlanner.entranceHint(from, to)}',
-                ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPanelBody(Room? from, Room? to) {
+    final steps = (from != null && to != null)
+        ? RoutePlanner.plan(widget.repo, from, to, path: _path)
+        : null;
+    final hint =
+        (from != null && to != null) ? RoutePlanner.entranceHint(from, to) : null;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                children: [
+                  _PlaceField(
+                    icon: Icons.my_location,
+                    label: 'Где вы сейчас',
+                    hint: 'Укажите аудиторию рядом с вами',
+                    room: from,
+                    onTap: () => _pick(isFrom: true),
+                  ),
+                  const SizedBox(height: 12),
+                  _PlaceField(
+                    icon: Icons.flag_outlined,
+                    label: 'Куда идти',
+                    hint: 'Укажите нужную аудиторию',
+                    room: to,
+                    onTap: () => _pick(isFrom: false),
+                  ),
+                ],
               ),
-            if (path == null) ...[
-              const SizedBox(height: 8),
-              const Text(
+            ),
+            IconButton(
+              tooltip: 'Поменять местами',
+              icon: const Icon(Icons.swap_vert, color: kBurgundy),
+              onPressed: (from == null && to == null) ? null : _swap,
+            ),
+          ],
+        ),
+        if (steps != null) ...[
+          const SizedBox(height: 16),
+          const _SectionTitle('Как пройти'),
+          const SizedBox(height: 4),
+          for (final st in steps)
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(st.icon, color: kBurgundy),
+              title: Text(st.text),
+            ),
+          if (hint != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text('Если идёте от центрального входа: $hint'),
+            ),
+          if (_path == null)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text(
                 'Линия маршрута на схеме появится, когда для этажа будет готов граф проходов.',
                 style: TextStyle(fontStyle: FontStyle.italic),
               ),
-            ],
-            const SizedBox(height: 16),
-            const _SectionTitle('Схема этажа'),
-            const SizedBox(height: 8),
-            ..._planSection(from, to, path),
-          ],
+            ),
         ],
-      ),
+        const SizedBox(height: 4),
+      ],
     );
   }
 }
@@ -2340,7 +2477,7 @@ class _PlaceField extends StatelessWidget {
           labelText: label,
           prefixIcon: Icon(icon, color: kBurgundy),
           filled: true,
-          fillColor: Colors.white,
+          fillColor: kBackground,
           border: const OutlineInputBorder(
             borderRadius: BorderRadius.all(Radius.circular(16)),
             borderSide: BorderSide.none,
